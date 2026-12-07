@@ -2,35 +2,69 @@
 
 Daily data quality checks for **end-of-day equity prices** and the **U.S. Treasury par yield curve**, with a detection test that plants known errors and measures how many the checks catch.
 
-Each day it:
+## The problem
+
+Valuations, risk numbers and P&L are only as good as the prices behind them. Market data errors are common and usually quiet:
+
+- a vendor repeats yesterday's close for days (**stale price**)
+- a price is printed 10× too high for one day (**bad print**)
+- a stock split isn't applied, so the price appears to halve overnight (**unadjusted split**)
+- a yield of 4.5% arrives as 45 (**decimal slip**), or a tenor is simply blank
+- two vendors disagree, and nobody notices until a report doesn't tie out
+
+None of these crash a pipeline. They load fine and flow downstream. The usual defence is a handful of fixed-threshold rules, which raises two problems:
+
+1. **Naive rules get the market wrong.** A day when every stock falls 8% is a market move, not 30 bad prices, and an inverted yield curve is real, not an error.
+2. **Nobody measures the checks themselves.** A data quality check that has never been tested against known errors has an unknown catch rate. You can't say how many problems it misses or how often it raises false alarms.
+
+## The solution at a glance
+
+Each weekday the monitor:
 - loads prices for 30 large-cap stocks
 - loads the Treasury curve from two publishers (Treasury and FRED) and compares them
-- runs 16 checks (SQL and statistical)
+- runs **16 checks** (SQL and statistical) that adjust for market-wide moves and don't let one outlier distort the baseline
 - writes an HTML report and a CSV of every flag
 
-The detection test then reports **recall, precision and false alarms per error type**. On real data it caught **129 of 130 planted errors (99.2% recall) at 97.7% precision** ([results](#results-on-real-data-run-of-november-23-2026)).
+A **detection test** then plants labelled errors in a copy of the data and reports **recall, precision and false alarms per error type**. On real data it caught **129 of 130 planted errors (99.2% recall) at 97.7% precision** ([results](#results-on-real-data-run-of-november-23-2026)).
 
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Sources["Free public sources"]
+        Y[Yahoo Finance<br/>30 stocks, OHLCV]
+        T[U.S. Treasury<br/>par yield curve, 14 tenors]
+        F[FRED<br/>DGS1MO–DGS30, 11 tenors]
+    end
+
+    GH[GitHub Actions<br/>weekdays 23:30 UTC] -.->|pdq daily| FETCH
+    Y --> FETCH[pdq fetch<br/>fetch.py]
+    T --> FETCH
+    F --> FETCH
+    FETCH --> DB[(SQLite<br/>prices, yields)]
+
+    subgraph Checks["pdq check"]
+        DB --> SQL[SQL checks<br/>sql/checks/*.sql]
+        DB --> STAT[Statistical checks<br/>checks.py + stats.py]
+        SQL --> ISS[(issues)]
+        STAT --> ISS
+    end
+
+    subgraph Eval["pdq evaluate"]
+        DB --> INJ[Plant labelled errors<br/>inject.py]
+        INJ --> RERUN[Re-run all 16 checks]
+        RERUN --> SCORE[Score: recall, precision,<br/>false alarms<br/>evaluate.py]
+    end
+
+    ISS --> OUT[reports/report.html<br/>issues.csv]
+    SCORE --> OUT
 ```
-pdq fetch     ->  SQLite (prices, yields)  ->  pdq check  ->  reports/report.html + issues.csv
-                                           ->  pdq evaluate (plant errors, score the checks)
-```
 
-## Quick start
+The two commands share the same check code: `pdq check` runs it on the data as loaded, and `pdq evaluate` runs it again on a copy with errors planted, so what gets scored is exactly what runs in production.
 
-```bash
-python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -e ".[live,dev]"
+## How it's implemented
 
-pdq demo                 # synthetic data, no internet needed: reports/demo/report.html
-pytest -q                # 16 tests
-
-pdq fetch                # real data from 2023-01-01 (change in config.toml)
-pdq check --with-eval    # checks + detection test on the real data: reports/report.html
-```
-
-`pdq daily` runs fetch and check together. The GitHub Action in `.github/workflows/daily.yml` runs it every weekday after the close and uploads the report as a build artifact.
-
-## Data sources (all free, no account)
+### Data sources (all free, no account)
 
 | Data | Primary | Comparison source |
 |---|---|---|
@@ -39,7 +73,7 @@ pdq check --with-eval    # checks + detection test on the real data: reports/rep
 
 The equity cross-source checks (`cross_source_price`, `cross_source_level_shift`) need a second price vendor. The free ones tried, Stooq and Nasdaq.com, block scripted downloads, so these two checks run only on the synthetic demo data. Adding a keyed vendor later (Tiingo, Alpha Vantage) means one loader in `fetch.py` that returns the same columns.
 
-## The checks
+### The 16 checks
 
 | Check | Data | How it works | Severity |
 |---|---|---|---|
@@ -62,17 +96,7 @@ The equity cross-source checks (`cross_source_price`, `cross_source_level_shift`
 
 All thresholds live in `config.toml`.
 
-### Design choices worth knowing (interview prep)
-
-- **Robust z-scores, using past data only.** The median and MAD come from the previous 60 days, not including today. A bad value cannot widen its own yardstick, and one old spike does not blunt later ones the way it would with mean and standard deviation.
-- **Market-adjusted returns.** Each stock's return minus that day's cross-sectional median. A day when everything falls 8% is a market event, not 30 data errors (there is a test for exactly this).
-- **Spike-then-revert logic.** A price printed 10× too high shows up as +230% then −230% in log terms. Treating that as one bad print, and not flagging the day after, keeps the reversal from being counted as a second error.
-- **Catch-up suppression.** After a stale run ends, the price jumps to where it should be. That jump is already explained by the `stale_price` flag, so it is not raised again as an outlier.
-- **Ratio, not level, for vendor comparison.** Vendors adjust for dividends differently, so their levels drift apart slowly. The day-over-day change in their ratio is near zero unless something is wrong.
-- **Kink attribution.** A bad 5Y value also bends the lines used to test 3Y and 7Y. The check reports only the tenor with the largest excess, and does not blame an interior tenor when its end-tenor neighbour (1M or 30Y) has its own jump.
-- **Inversions are not errors.** A negative 2s10s spread is real (it stayed negative from mid-2022 to late 2024). It is reported as info when it changes sign, never as a data problem.
-
-## The detection test
+### The detection test
 
 `pdq evaluate` (or `pdq check --with-eval`):
 
@@ -84,6 +108,20 @@ All thresholds live in `config.toml`.
    - **caught:** any error or warning lands on the planted (dataset, date, key)
    - **classified:** the flag came from the check meant for that error type
    - **false alarm:** a new flag (not in the baseline) that matches no planted error
+
+## Design decisions and trade-offs
+
+- **Robust z-scores, using past data only.** The median and MAD come from the previous 60 days, not including today. A bad value cannot widen its own yardstick, and one old spike does not blunt later ones the way it would with mean and standard deviation.
+- **Market-adjusted returns.** Each stock's return minus that day's cross-sectional median. A day when everything falls 8% is a market event, not 30 data errors (there is a test for exactly this).
+- **Spike-then-revert logic.** A price printed 10× too high shows up as +230% then −230% in log terms. Treating that as one bad print, and not flagging the day after, keeps the reversal from being counted as a second error.
+- **Catch-up suppression.** After a stale run ends, the price jumps to where it should be. That jump is already explained by the `stale_price` flag, so it is not raised again as an outlier.
+- **Ratio, not level, for vendor comparison.** Vendors adjust for dividends differently, so their levels drift apart slowly. The day-over-day change in their ratio is near zero unless something is wrong.
+- **Kink attribution.** A bad 5Y value also bends the lines used to test 3Y and 7Y. The check reports only the tenor with the largest excess, and does not blame an interior tenor when its end-tenor neighbour (1M or 30Y) has its own jump.
+- **Inversions are not errors.** A negative 2s10s spread is real (it stayed negative from mid-2022 to late 2024). It is reported as info when it changes sign, never as a data problem.
+
+- **Measure the checks, don't just write them.** Planting labelled errors turns "we have checks" into "we catch 99% of these error types with 3 false alarms". It also exposes the weak spots: see the one missed yield spike below.
+
+## Results
 
 ### Results on real data (run of November 23, 2026)
 
@@ -111,6 +149,25 @@ Data checked: 29,310 Yahoo price rows for 30 stocks, 13,122 Treasury and 10,692 
 Every caught error was also flagged by the check meant for its type. The one miss was a yield spike, most likely on one of the bill tenors FRED doesn't publish (1.5M, 2M or 4M), so the Treasury-vs-FRED check could not see it, and the move stayed under the 40 bp jump limit, the robust z-score limit and the kink limit. The equity cross-source error type is not planted on real data because there is no second live stock vendor.
 
 On the synthetic demo data (`pdq demo`) the checks catch 140/140 planted errors with about 98% precision. Synthetic errors are easier to spot than real ones, so the real-data numbers above are the ones to quote.
+
+## Running it
+
+```bash
+python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
+pip install -e ".[live,dev]"
+
+pdq demo                 # synthetic data, no internet needed: reports/demo/report.html
+pytest -q                # 16 tests
+
+pdq fetch                # real data from 2023-01-01 (change in config.toml)
+pdq check --with-eval    # checks + detection test on the real data: reports/report.html
+```
+
+`pdq daily` runs fetch and check together. The GitHub Action in `.github/workflows/daily.yml` runs the tests, then `pdq daily --with-eval` every weekday at 23:30 UTC (after the US close and the Treasury curve are out), and uploads the report as a build artifact.
+
+## Tech stack
+
+Python · SQLite (window functions, gaps-and-islands SQL) · pandas · NumPy · matplotlib · yfinance · pytest · GitHub Actions
 
 ## Project layout
 
